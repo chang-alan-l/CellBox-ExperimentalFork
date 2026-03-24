@@ -1,5 +1,5 @@
 """
-This module defines the training of the model
+Training loop using JAX and optax.
 """
 
 import os
@@ -7,285 +7,311 @@ import glob
 import time
 import numpy as np
 import pandas as pd
-import tensorflow.compat.v1 as tf
-from tensorflow.compat.v1.errors import OutOfRangeError
+import jax
+import jax.numpy as jnp
+import optax
 import cellbox
-from typing import Sequence, Any
 from cellbox.utils import TimeLogger
-tf.disable_v2_behavior()
 
 
-def train_substage(
-    model, sess, lr_val, l1_lambda, l2_lambda, n_epoch,
-    n_iter, n_iter_buffer, n_iter_patience, args) -> None:
-    """
-    Training function that does one stage of training. The stage training
-    can be repeated and modified to give better training result.
+def make_train_step(forward_fn, W_mask, weight_loss, optimizer):
+    """Create a JIT-compiled training step function.
 
     Args:
-        model (cellbox.model.PertBio): an CellBox instance
-        sess (tf.Session): current session, need reinitialization for every nT
-        lr_val (float): learning rate (read in from config file)
-        l1_lambda (float): l1 regularization weight
-        l2_lambda (float): l2 regularization weight
-        n_epoch (int): maximum number of epochs
-        n_iter (int): maximum number of iterations
-        n_iter_buffer (int): training loss moving average window
-        n_iter_patience (int): training loss tolerance
-        args (cellbox.config.Config): The model args.
-    """
+        forward_fn: forward(params, pert) -> yhat
+        W_mask: Weight constraint mask for regularization.
+        weight_loss: 'expr' or 'None'.
+        optimizer: optax optimizer instance.
 
+    Returns:
+        step_fn(params, opt_state, pert, expr, l1, l2) -> (params, opt_state, loss, mse)
+    """
+    @jax.jit
+    def step(params, opt_state, pert_batch, expr_batch, l1_lambda, l2_lambda):
+        def loss_fn(params):
+            yhat = forward_fn(params, pert_batch)
+            W = params['W_raw'] * W_mask
+            if weight_loss == 'expr':
+                mse = jnp.mean(jnp.square(expr_batch - yhat) * jnp.abs(expr_batch))
+            else:
+                mse = jnp.mean(jnp.square(expr_batch - yhat))
+            l1_loss = l1_lambda * jnp.sum(jnp.abs(W))
+            l2_loss = l2_lambda * jnp.sum(jnp.square(W))
+            return mse + l1_loss + l2_loss, mse
+
+        (total_loss, mse), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+        updates, new_opt_state = optimizer.update(grads, opt_state, params)
+        new_params = optax.apply_updates(params, updates)
+        return new_params, new_opt_state, total_loss, mse
+
+    return step
+
+
+def make_eval_fn(forward_fn, W_mask, weight_loss):
+    """Create a JIT-compiled evaluation function.
+
+    Returns:
+        eval_fn(params, pert, expr, l1, l2) -> (loss, mse)
+    """
+    @jax.jit
+    def evaluate(params, pert, expr, l1_lambda, l2_lambda):
+        yhat = forward_fn(params, pert)
+        W = params['W_raw'] * W_mask
+        if weight_loss == 'expr':
+            mse = jnp.mean(jnp.square(expr - yhat) * jnp.abs(expr))
+        else:
+            mse = jnp.mean(jnp.square(expr - yhat))
+        l1_loss = l1_lambda * jnp.sum(jnp.abs(W))
+        l2_loss = l2_lambda * jnp.sum(jnp.square(W))
+        return mse + l1_loss + l2_loss, mse
+
+    return evaluate
+
+
+def make_predict_fn(forward_fn):
+    """Create a JIT-compiled prediction function."""
+    @jax.jit
+    def predict(params, pert):
+        return forward_fn(params, pert)
+    return predict
+
+
+def train_substage(params, args, dataset, key,
+                   lr_val, l1_lambda, l2_lambda,
+                   n_epoch, n_iter, n_iter_buffer, n_iter_patience):
+    """Train one substage with early stopping.
+
+    Args:
+        params: Model parameters dict.
+        args: Config object.
+        dataset: Dataset dict with pert_train, expr_train, etc.
+        key: JAX PRNG key.
+        lr_val: Learning rate.
+        l1_lambda: L1 regularization weight.
+        l2_lambda: L2 regularization weight.
+        n_epoch: Max number of epochs.
+        n_iter: Max number of iterations.
+        n_iter_buffer: Moving average window for validation loss.
+        n_iter_patience: Early stopping patience.
+
+    Returns:
+        Updated params dict.
+    """
     stages = glob.glob("*best*.csv")
     try:
         substage_i = 1 + max([int(stage[0]) for stage in stages])
     except Exception:
         substage_i = 1
 
-    best_params = Screenshot(args, n_iter_buffer)
+    # Setup model forward and optimizer
+    W_mask = cellbox.model.compute_W_mask(
+        args.n_x, args.n_protein_nodes, args.n_activity_nodes)
+    forward_fn = cellbox.model.make_forward(args)
+
+    optimizer = optax.adam(lr_val)
+    opt_state = optimizer.init(params)
+
+    step_fn = make_train_step(forward_fn, W_mask, args.weight_loss, optimizer)
+    eval_fn = make_eval_fn(forward_fn, W_mask, args.weight_loss)
+    predict_fn = make_predict_fn(forward_fn)
+
+    tracker = BestModelTracker(args, n_iter_buffer)
+
+    args.logger.log("--------- lr: {}\tl1: {}\tl2: {}".format(
+        lr_val, l1_lambda, l2_lambda))
 
     n_unchanged = 0
     idx_iter = 0
-    for key in args.feed_dicts:
-        args.feed_dicts[key].update({
-            model.lr: lr_val,
-            model.l1_lambda: l1_lambda,
-            model.l2_lambda: l2_lambda
-        })
-    args.logger.log("--------- lr: {}\tl1: {}\tl2: {}\t".format(
-        lr_val, l1_lambda, l2_lambda))
+    l1_jnp = jnp.float32(l1_lambda)
+    l2_jnp = jnp.float32(l2_lambda)
 
-    sess.run(model.iter_monitor.initializer, feed_dict=args.feed_dicts['valid_set'])
     for idx_epoch in range(n_epoch):
-
         if idx_iter > n_iter or n_unchanged > n_iter_patience:
             break
 
-        sess.run(model.iter_train.initializer, feed_dict=args.feed_dicts['train_set'])
-        while True:
+        key, shuffle_key = jax.random.split(key)
+        for pert_batch, expr_batch in cellbox.dataset.batch_iterator(
+                dataset['pert_train'], dataset['expr_train'],
+                args.batchsize, shuffle_key):
+
             if idx_iter > n_iter or n_unchanged > n_iter_patience:
                 break
-            t0 = time.perf_counter()
-            try:
-                _, loss_train_i, loss_train_mse_i = sess.run(
-                    (model.op_optimize, model.train_loss, model.train_mse_loss),
-                    feed_dict=args.feed_dicts['train_set'])
-            except OutOfRangeError:  # for iter_train
-                break
 
-            # record training
-            loss_valid_i, loss_valid_mse_i = sess.run(
-                (model.monitor_loss, model.monitor_mse_loss),
-                feed_dict=args.feed_dicts['valid_set'])
-            new_loss = best_params.avg_n_iters_loss(loss_valid_i)
+            t0 = time.perf_counter()
+
+            # Training step
+            params, opt_state, loss_train_i, mse_train_i = step_fn(
+                params, opt_state, pert_batch, expr_batch, l1_jnp, l2_jnp)
+
+            # Validation loss (full validation set)
+            loss_valid_i, mse_valid_i = eval_fn(
+                params, dataset['pert_valid'], dataset['expr_valid'],
+                l1_jnp, l2_jnp)
+
+            new_loss = tracker.avg_n_iters_loss(float(loss_valid_i))
+
             if args.export_verbose > 0:
-                print(("Substage:{}\tEpoch:{}/{}\tIteration: {}/{}" +"\tloss (train):{:1.6f}\tloss (buffer on valid):"
-                       "{:1.6f}" + "\tbest:{:1.6f}\tTolerance: {}/{}").format(substage_i, idx_epoch, n_epoch, idx_iter,
-                                                                              n_iter, loss_train_i, new_loss,
-                                                                              best_params.loss_min, n_unchanged,
-                                                                              n_iter_patience))
-            append_record("record_eval.csv",
-                          [idx_epoch, idx_iter, loss_train_i, loss_valid_i, loss_train_mse_i,
-                           loss_valid_mse_i, None, time.perf_counter() - t0])
-            # early stopping
+                print(("Substage:{}\tEpoch:{}/{}\tIteration: {}/{}"
+                       "\tloss (train):{:1.6f}\tloss (buffer on valid):{:1.6f}"
+                       "\tbest:{:1.6f}\tTolerance: {}/{}").format(
+                    substage_i, idx_epoch, n_epoch, idx_iter, n_iter,
+                    float(loss_train_i), new_loss, tracker.loss_min,
+                    n_unchanged, n_iter_patience))
+
+            append_record("record_eval.csv", [
+                idx_epoch, idx_iter, float(loss_train_i), float(loss_valid_i),
+                float(mse_train_i), float(mse_valid_i), None,
+                time.perf_counter() - t0
+            ])
+
             idx_iter += 1
-            if new_loss < best_params.loss_min:
+            if new_loss < tracker.loss_min:
                 n_unchanged = 0
-                best_params.screenshot(sess, model, substage_i, args=args,
-                                       node_index=args.dataset['node_index'], loss_min=new_loss)
+                tracker.screenshot(
+                    params, predict_fn, substage_i, args, dataset,
+                    loss_min=new_loss)
             else:
                 n_unchanged += 1
 
-    # Evaluation on valid set
+    # Final evaluation on validation set
     t0 = time.perf_counter()
-    sess.run(model.iter_eval.initializer, feed_dict=args.feed_dicts['valid_set'])
-    loss_valid_i, loss_valid_mse_i = eval_model(
-        sess, model.iter_eval, (model.eval_loss, model.eval_mse_loss),
-        args.feed_dicts['valid_set'], n_batches_eval=args.n_batches_eval)
-    append_record("record_eval.csv", [-1, None, None, loss_valid_i, None, loss_valid_mse_i, None, time.perf_counter() - t0])
+    loss_valid_i, mse_valid_i = eval_fn(
+        params, dataset['pert_valid'], dataset['expr_valid'], l1_jnp, l2_jnp)
+    append_record("record_eval.csv", [
+        -1, None, None, float(loss_valid_i), None, float(mse_valid_i),
+        None, time.perf_counter() - t0
+    ])
 
-    # Evaluation on test set
+    # Final evaluation on test set
     t0 = time.perf_counter()
-    sess.run(model.iter_eval.initializer, feed_dict=args.feed_dicts['test_set'])
-    loss_test_mse = eval_model(
-        sess, model.iter_eval, model.eval_mse_loss,
-        args.feed_dicts['test_set'], n_batches_eval=args.n_batches_eval)
-    append_record("record_eval.csv", [-1, None, None, None, None, None, loss_test_mse, time.perf_counter() - t0])
+    loss_test, mse_test = eval_fn(
+        params, dataset['pert_test'], dataset['expr_test'], l1_jnp, l2_jnp)
+    append_record("record_eval.csv", [
+        -1, None, None, None, None, None, float(mse_test),
+        time.perf_counter() - t0
+    ])
 
-    best_params.save()
-    args.logger.log("------------------ Substage {} finished!-------------------".format(substage_i))
-    save_model(args.saver, sess, './' + args.ckpt_name)
+    tracker.save()
+    args.logger.log(
+        "------------------ Substage {} finished!-------------------".format(
+            substage_i))
+    save_params(params, './' + args.ckpt_name)
+
+    return params
 
 
-def append_record(filename: str, contents: Sequence[Any]) -> None:
-    """Appends the contents to the log."""
+def train_model(params, args, dataset):
+    """Train the model through all substages.
+
+    Args:
+        params: Model parameters dict.
+        args: Config object with sub_stages list.
+        dataset: Dataset dict with pert_train, expr_train, etc.
+
+    Returns:
+        Trained params dict.
+    """
+    args.logger = TimeLogger(time_logger_step=1, hierachy=2)
+    key = jax.random.PRNGKey(args.seed)
+
+    for substage in args.sub_stages:
+        n_iter_buffer = substage.get('n_iter_buffer', args.n_iter_buffer)
+        n_iter = substage.get('n_iter', args.n_iter)
+        n_iter_patience = substage.get('n_iter_patience', args.n_iter_patience)
+        n_epoch = substage.get('n_epoch', args.n_epoch)
+        l1 = substage.get('l1lambda', getattr(args, 'l1lambda', 0))
+        l2 = substage.get('l2lambda', getattr(args, 'l2lambda', 0))
+
+        key, train_key = jax.random.split(key)
+        params = train_substage(
+            params, args, dataset, train_key,
+            lr_val=substage['lr_val'],
+            l1_lambda=l1, l2_lambda=l2,
+            n_epoch=n_epoch, n_iter=n_iter,
+            n_iter_buffer=n_iter_buffer, n_iter_patience=n_iter_patience)
+
+    return params
+
+
+def append_record(filename, contents):
+    """Append a row to a CSV log file."""
     with open(filename, 'a') as f:
         for content in contents:
             f.write('{},'.format(content))
         f.write('\n')
 
 
-def eval_model(
-    sess, eval_iter, obj_fn, eval_dict, return_avg=True,
-    n_batches_eval=None) -> np.ndarray:
-    """Uses a given model to make predictions.
-    
-    Args:
-        sess: The training session for tensorflow v1.
-        eval_iter: The data iterator used for evaluation.
-        obj_fn: The operator used to evaluate. 
-        eval_dict: The feed_dict used for sess.run().
-        return_avg: Whether to calculates an average of the evaluated tensor.
-        n_batches_eval: The max number of batches used for training. If None,
-            uses all the batches.
-
-    Returns:
-        The evaluated objective function.
-    """
-    sess.run(eval_iter.initializer, feed_dict=eval_dict)
-    counter = 0
-    eval_results = []
-    while True:
-        try:
-            eval_results.append(sess.run(obj_fn, feed_dict=eval_dict))
-        except OutOfRangeError:
-            break
-        counter += 1
-        if n_batches_eval is not None and counter > n_batches_eval:
-            break
-    if return_avg:
-        return np.mean(np.array(eval_results), axis=0)
-    return np.vstack(eval_results)
+def save_params(params, path):
+    """Save model parameters to a numpy .npz file."""
+    if not path.endswith('.npz'):
+        path = path + '.npz'
+    np.savez(path, **{k: np.array(v) for k, v in params.items()})
 
 
-def train_model(model, args) -> None:
-    """Trains the model given the model instance and args."""
-    args.logger = TimeLogger(time_logger_step=1, hierachy=2)
-
-    # Check if all variables in scope
-    # TODO: put variables under appropriate scopes
-    for i in tf.compat.v1.get_collection(
-        tf.compat.v1.GraphKeys.GLOBAL_VARIABLES, scope='initialization'):
-        print(i)
-
-    # Initialization
-    args.saver = tf.compat.v1.train.Saver()
-    from tensorflow.core.protobuf import rewriter_config_pb2
-    config = tf.compat.v1.ConfigProto()
-    off = rewriter_config_pb2.RewriterConfig.OFF
-    config.graph_options.rewrite_options.memory_optimization = off
-
-    # Launching session
-    sess = tf.compat.v1.Session(config=config)
-    sess.run(tf.compat.v1.global_variables_initializer())
-    try:
-        args.saver.restore(sess, './' + args.ckpt_name)
-        print('Load existing model at {}...'.format(args.ckpt_name))
-    except Exception:
-        print('Create new model at {}...'.format(args.ckpt_name))
-
-    # Training
-    for substage in args.sub_stages:
-        n_iter_buffer = substage['n_iter_buffer'] if 'n_iter_buffer' in substage else args.n_iter_buffer
-        n_iter = substage['n_iter'] if 'n_iter' in substage else args.n_iter
-        n_iter_patience = substage['n_iter_patience'] if 'n_iter_patience' in substage else args.n_iter_patience
-        n_epoch = substage['n_epoch'] if 'n_epoch' in substage else args.n_epoch
-        l1 = substage['l1lambda'] if 'l1lambda' in substage else args.l1lambda if hasattr(args, 'l1lambda') else 0
-        l2 = substage['l2lambda'] if 'l2lambda' in substage else args.l2lambda if hasattr(args, 'l2lambda') else 0
-        train_substage(model, sess, substage['lr_val'], l1_lambda=l1, l2_lambda=l2, n_epoch=n_epoch,
-                       n_iter=n_iter, n_iter_buffer=n_iter_buffer, n_iter_patience=n_iter_patience, args=args)
-
-    # Terminate session
-    sess.close()
-    tf.compat.v1.reset_default_graph()
+def load_params(path):
+    """Load model parameters from a numpy .npz file."""
+    if not path.endswith('.npz'):
+        path = path + '.npz'
+    data = np.load(path)
+    return {k: jnp.array(data[k]) for k in data.files}
 
 
-def save_model(saver, sess, path) -> None:
-    """Saves the model and session to a given filepath."""
-    # Save the variables to disk.
-    tmp = saver.save(sess, path)
-    print("Model saved in path: %s" % tmp)
-
-
-class Screenshot(dict):
-    """The class that tracks the model metadata."""
+class BestModelTracker:
+    """Tracks the best model during training and saves results to CSV."""
 
     def __init__(self, args, n_iter_buffer):
-        """Creates the instance and initialize the variables.
-        
-        Args:
-            args (cellbox.config.Config): The model args.
-            n_iter_buffer (int): The moving average window for model losses. 
-        """
-        # initialize loss_min
-        super().__init__()
-        self.loss_min = 1000
-        # initialize tuning_metric
+        self.loss_min = 1000.0
         self.saved_losses = [self.loss_min]
         self.n_iter_buffer = n_iter_buffer
-        # initialize verbose
-        self.summary = {}
-        self.summary = {}
-        self.substage_i = []
+        self.substage_i = 0
         self.export_verbose = args.export_verbose
+        self.results = {}
 
-    def avg_n_iters_loss(self, new_loss: float) -> float:
-        """Averages the last few losses"""
-        self.saved_losses = self.saved_losses + [new_loss]
+    def avg_n_iters_loss(self, new_loss):
+        """Compute moving average of recent losses."""
+        self.saved_losses.append(new_loss)
         self.saved_losses = self.saved_losses[-self.n_iter_buffer:]
         return sum(self.saved_losses) / len(self.saved_losses)
 
-    def screenshot(self, sess, model, substage_i, node_index, loss_min, args):
-        """Evaluates the model performance and updates the summary files and best config.
-        
-        Args:
-            sess (tf.Session): The session for tensorflow v1.
-            model (cellbox.models.PertBio): The instance for the model.
-            substage_i (int): The index for the training substage.
-            node_index (pandas.DataFrame): A dataframe of node indices.
-            loss_min (int): The best loss so far.
-            args (cellbox.config.Config): The model args.
-        """
+    def screenshot(self, params, predict_fn, substage_i, args, dataset,
+                   loss_min):
+        """Save a snapshot of the best model."""
         self.substage_i = substage_i
         self.loss_min = loss_min
-        # Save the variables to disk.
+        node_index = dataset['node_index']
+
         if self.export_verbose > 0:
-            params = sess.run(model.params)
-            for item in params:
-                try:
-                    params[item] = pd.DataFrame(params[item], index=node_index[0])
-                except Exception:
-                    params[item] = pd.DataFrame(params[item])
-            self.update(params)
+            self.results = {}
+            W_mask = cellbox.model.compute_W_mask(
+                args.n_x, args.n_protein_nodes, args.n_activity_nodes)
+            W = np.array(params['W_raw'] * W_mask)
+            eps = np.array(jax.nn.softplus(params['eps_raw']))
+            alpha = np.array(jax.nn.softplus(params['alpha_raw']))
 
-        if self.export_verbose > 1 or self.export_verbose == -1:  # no params but y_hat
-            sess.run(model.iter_eval.initializer, feed_dict=model.args.feed_dicts['test_set'])
-            y_hat = eval_model(sess, model.iter_eval, model.eval_yhat, args.feed_dicts['test_set'], return_avg=False)
-            y_hat = pd.DataFrame(y_hat, columns=node_index[0])
-            self.update({'y_hat': y_hat})
-
-        if self.export_verbose > 2:
             try:
-                # TODO: not yet support data iterators
-                summary_train = sess.run(model.convergence_metric,
-                                         feed_dict={model.in_pert: args.dataset['pert_train']})
-                summary_test = sess.run(model.convergence_metric, feed_dict={model.in_pert: args.dataset['pert_test']})
-                summary_valid = sess.run(model.convergence_metric,
-                                         feed_dict={model.in_pert: args.dataset['pert_valid']})
-                summary_train = pd.DataFrame(summary_train, columns=[node_index.values + '_mean', node_index.values +
-                                                                     '_sd', node_index.values + '_dxdt'])
-                summary_test = pd.DataFrame(summary_test, columns=[node_index.values + '_mean', node_index.values +
-                                                                   '_sd', node_index.values + '_dxdt'])
-                summary_valid = pd.DataFrame(summary_valid, columns=[node_index.values + '_mean', node_index.values +
-                                                                     '_sd', node_index.values + '_dxdt'])
-                self.update(
-                    {'summary_train': summary_train, 'summary_test': summary_test, 'summary_valid': summary_valid}
-                )
+                self.results['W'] = pd.DataFrame(W, index=node_index[0])
             except Exception:
-                pass
+                self.results['W'] = pd.DataFrame(W)
+            self.results['eps'] = pd.DataFrame(eps)
+            self.results['alpha'] = pd.DataFrame(alpha)
+
+            if 'psi_raw' in params:
+                psi = np.array(jax.nn.softplus(params['psi_raw']))
+                self.results['psi'] = pd.DataFrame(psi)
+
+        if self.export_verbose > 1 or self.export_verbose == -1:
+            y_hat = np.array(predict_fn(params, dataset['pert_test']))
+            try:
+                self.results['y_hat'] = pd.DataFrame(
+                    y_hat, columns=node_index[0])
+            except Exception:
+                self.results['y_hat'] = pd.DataFrame(y_hat)
 
     def save(self):
-        """Exports the best model metadata to a CSV file."""
+        """Export the best model metadata to CSV files."""
         for file in glob.glob(str(self.substage_i) + "_best.*.csv"):
             os.remove(file)
-        for key in self:
-            self[key].to_csv("{}_best.{}.loss.{}.csv".format(self.substage_i, key, self.loss_min))
+        for key in self.results:
+            self.results[key].to_csv(
+                "{}_best.{}.loss.{}.csv".format(
+                    self.substage_i, key, self.loss_min))

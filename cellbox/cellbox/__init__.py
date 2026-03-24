@@ -1,12 +1,14 @@
 """
-Import all necessary modules
+CellBox: differentiable ODE-based perturbation response modeling.
+
+Built on JAX and diffrax for fast, differentiable ODE solving.
 """
 from cellbox.config import Config
-from cellbox.model import *
-from cellbox.kernel import *
-from cellbox.dataset import *
-from cellbox.train import *
-from cellbox.utils import *
+from cellbox import model
+from cellbox import kernel
+from cellbox import dataset
+from cellbox import train
+from cellbox import utils
 from cellbox.version import __version__, VERSION, get_msg
 
 get_msg()
